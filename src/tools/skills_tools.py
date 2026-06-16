@@ -6,6 +6,7 @@ from .analysis.data_distribution import execute_data_distribution
 from .analysis.data_fetching_helper import AnalysisParameters
 from .analysis.log_pattern_analysis import execute_log_pattern_analysis
 from .analysis.metric_change_analysis import execute_metric_change_analysis
+from .analysis.root_cause_ranking import execute_root_cause_ranking
 from .tool_logging import log_tool_error
 from .tool_params import baseToolArgs
 from .utils import format_json
@@ -98,6 +99,69 @@ class MetricChangeAnalysisToolArgs(baseToolArgs):
             'are few numeric columns so distinct services / hosts / KPIs are not blended. '
             'Never pass time/date fields. '
             'Output `field` becomes "<group>_<column>" (or "<g1>|<g2>_<column>" for multiple).'
+        ),
+    )
+
+
+class RootCauseRankingToolArgs(baseToolArgs):
+    """Arguments for the RootCauseRankingTool."""
+
+    index: str = Field(description='Target OpenSearch metric index (long- or wide-format)')
+    selectionTimeRangeStart: str = Field(
+        description='Start of anomaly window (epoch seconds/ms or yyyy-MM-dd HH:mm:ss)'
+    )
+    selectionTimeRangeEnd: str = Field(description='End of anomaly window')
+    baselineTimeRangeStart: str = Field(
+        description='Start of baseline window (a quiet period before the anomaly)'
+    )
+    baselineTimeRangeEnd: str = Field(description='End of baseline window')
+    timeField: str = Field(description='Date/time field for filtering (confirm from the mapping)')
+    layout: str = Field(
+        default='auto',
+        description=(
+            "Index layout: 'auto' (default, detected from the mapping), 'long' "
+            '(metric name in a keyword field, value in one column), or '
+            "'wide' (many numeric columns, metric identity in the column name)."
+        ),
+    )
+    groupFields: list[str] = Field(
+        default_factory=list,
+        description=(
+            'LONG only: entity dimension(s) to rank on — ONE board per field. e.g. '
+            "['cmdb_id'] or OTel resource attrs ['k8s.node.name','k8s.pod.name',"
+            "'service.name']. Each must be a keyword field in the mapping (check "
+            'IndexMappingTool first). Defaults to [cmdb_id]. Ignored for WIDE indices '
+            '(entity parsed from column-name prefix).'
+        ),
+    )
+    metricNameField: str = Field(
+        default='kpi_name', description='LONG only: keyword field holding the metric name'
+    )
+    valueField: str = Field(
+        default='value', description='LONG only: numeric column holding the metric value'
+    )
+    columnSep: str = Field(
+        default='_',
+        description=(
+            "WIDE only: separator splitting a numeric column name into "
+            "<entity><sep><metric> (e.g. '_' for `ts-auth-service_container-cpu-...`)."
+        ),
+    )
+    entitySplit: str = Field(
+        default='',
+        description=(
+            "Optional: separator for a composite id that packs a hierarchy in ONE field "
+            "(e.g. '.' for `node-6.adservice-0`). Adds node-level and leaf-level boards. "
+            'Leave empty when levels are separate fields — use groupFields for those.'
+        ),
+    )
+    topN: int = Field(default=10, description='Number of top entities to return per board')
+    candidates: list[str] = Field(
+        default_factory=list,
+        description=(
+            'Optional closed set of component names to rank. Entities present in the '
+            'index but outside this set (noise sources, unrelated tenants) are dropped. '
+            'Pass the candidate component list when you have one; omit to rank all.'
         ),
     )
 
@@ -204,6 +268,53 @@ async def metric_change_analysis_tool(args: MetricChangeAnalysisToolArgs) -> lis
         return log_tool_error('MetricChangeAnalysisTool', e, 'executing MetricChangeAnalysisTool')
 
 
+async def root_cause_ranking_tool(args: RootCauseRankingToolArgs) -> list[dict]:
+    """Rank candidate components by joint multi-KPI anomaly score."""
+    try:
+        if not args.index or not args.selectionTimeRangeStart or not args.selectionTimeRangeEnd:
+            raise ValueError(
+                'Missing required parameters: index, selectionTimeRangeStart, selectionTimeRangeEnd'
+            )
+        if not args.baselineTimeRangeStart or not args.baselineTimeRangeEnd:
+            raise ValueError(
+                'Missing required parameters: baselineTimeRangeStart, baselineTimeRangeEnd'
+            )
+
+        params = AnalysisParameters(
+            {
+                'index': args.index,
+                'timeField': args.timeField,
+                'selectionTimeRangeStart': args.selectionTimeRangeStart,
+                'selectionTimeRangeEnd': args.selectionTimeRangeEnd,
+                'baselineTimeRangeStart': args.baselineTimeRangeStart,
+                'baselineTimeRangeEnd': args.baselineTimeRangeEnd,
+            }
+        )
+        params.validate()
+
+        top_n = args.topN if args.topN > 0 else 10
+
+        async with get_opensearch_client(args) as client:
+            result = await execute_root_cause_ranking(
+                client,
+                params,
+                top_n=top_n,
+                group_fields=args.groupFields or None,
+                metric_name_field=args.metricNameField or 'kpi_name',
+                value_field=args.valueField or 'value',
+                entity_split=args.entitySplit or None,
+                candidates=args.candidates or None,
+                layout=args.layout or 'auto',
+                column_sep=args.columnSep or '_',
+            )
+
+        formatted = format_json(result)
+        return [{'type': 'text', 'text': f'RootCauseRankingTool result:\n{formatted}'}]
+
+    except Exception as e:
+        return log_tool_error('RootCauseRankingTool', e, 'executing RootCauseRankingTool')
+
+
 async def log_pattern_analysis_tool(args: LogPatternAnalysisToolArgs) -> list[dict]:
     """Analyze log patterns in the specified index."""
     try:
@@ -271,6 +382,33 @@ SKILLS_TOOLS_REGISTRY = {
         'function': log_pattern_analysis_tool,
         'args_model': LogPatternAnalysisToolArgs,
         'min_version': '2.19.0',
+        'http_methods': 'POST',
+    },
+    'RootCauseRankingTool': {
+        'display_name': 'RootCauseRankingTool',
+        'description': (
+            'Finds WHICH entity (service/host/pod/node/DB) is the root cause from metrics, '
+            'by ranking each entity on how many of its OWN metrics deviate from a baseline '
+            'window together (robust z-score, artifacts filtered). A root cause shows a '
+            'coherent multi-metric shift; a downstream victim shows one loud metric. '
+            'Use this for COMPONENT localisation — especially when the loudest metric or '
+            'slowest trace keeps pointing at a victim, or the fault may be at host/node '
+            'level. (Contrast: MetricChangeAnalysisTool finds the single biggest-moving '
+            'METRIC, useful once the component is known.) '
+            'Usage: check IndexMappingTool first for the time field and entity field(s); '
+            'pass group_fields (entity dimensions to rank, one board each, e.g. '
+            "['cmdb_id'] or ['k8s.node.name','k8s.pod.name','service.name']), a baseline "
+            'window (quiet, before) and selection window (during). Optionally pass '
+            'candidates=[...] to restrict ranking to a known subset. Read the board with '
+            'the highest `concentration` (mostConcentratedDimension) as the level the fault '
+            "originates at; its top entity is the prime suspect, and that entity's "
+            '`families` indicate the fault dimension (cpu/disk/memory/network) to confirm '
+            'next. Layout auto-detected; times accept epoch or "yyyy-MM-dd HH:mm:ss".'
+        ),
+        'input_schema': RootCauseRankingToolArgs.model_json_schema(),
+        'function': root_cause_ranking_tool,
+        'args_model': RootCauseRankingToolArgs,
+        'min_version': '1.0.0',
         'http_methods': 'POST',
     },
     'MetricChangeAnalysisTool': {

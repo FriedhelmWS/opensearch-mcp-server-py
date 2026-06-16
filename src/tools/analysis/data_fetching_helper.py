@@ -82,7 +82,24 @@ class AnalysisParameters:
 
 
 def format_time_string(time_string: str) -> str:
-    """Format time string to ISO 8601 for OpenSearch compatibility."""
+    """Format time string to ISO 8601 for OpenSearch compatibility.
+
+    Accepts a Unix epoch (10-digit seconds or 13-digit milliseconds) in
+    addition to the textual datetime formats. Agents querying epoch-stored
+    indices naturally pass an integer; without this branch the function
+    falls through every textual parse and raises 'Invalid time format',
+    which the analysis tools surface as a misleading 'No data found'.
+    """
+    time_string = str(time_string).strip()
+
+    # Unix epoch (10-digit s / 13-digit ms) -> ISO 8601.
+    if time_string.isdigit() and len(time_string) in (10, 13):
+        epoch = int(time_string)
+        if len(time_string) == 13:
+            epoch /= 1000.0
+        dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+        return dt.strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
     # Normalize trailing 'Z' to '+00:00' for fromisoformat (Python 3.10 compat)
     normalized = time_string.replace('Z', '+00:00') if time_string.endswith('Z') else time_string
 
