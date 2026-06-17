@@ -400,7 +400,7 @@ SKILLS_TOOLS_REGISTRY = {
             "['cmdb_id'] or ['k8s.node.name','k8s.pod.name','service.name']), a baseline "
             'window (quiet, before) and selection window (during). Optionally pass '
             'candidates=[...] to restrict ranking to a known subset. Read the board with '
-            'the highest `concentration` (mostConcentratedDimension) as the level the fault '
+            'the highest `separation` (mostSeparatedDimension) as the level the fault '
             "originates at; its top entity is the prime suspect, and that entity's "
             '`families` indicate the fault dimension (cpu/disk/memory/network) to confirm '
             'next. Layout auto-detected; times accept epoch or "yyyy-MM-dd HH:mm:ss".'
